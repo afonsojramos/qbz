@@ -329,7 +329,7 @@ impl WsTransport for NativeWsTransport {
 }
 
 async fn run_native_transport_loop(
-    config: WsTransportConfig,
+    mut config: WsTransportConfig,
     mut outbound_rx: mpsc::Receiver<OutboundEnvelope>,
     mut shutdown_rx: watch::Receiver<bool>,
     events_tx: broadcast::Sender<TransportEvent>,
@@ -341,8 +341,12 @@ async fn run_native_transport_loop(
     let mut backoff = base_backoff;
     let mut reconnect_attempt: u32 = 0;
     let mut msg_id: u32 = 0;
+    let mut first_connect = true;
 
     loop {
+        if !std::mem::take(&mut first_connect) {
+            refresh_credentials(&mut config, &mut shutdown_rx).await;
+        }
         if *shutdown_rx.borrow() {
             break;
         }
@@ -829,6 +833,31 @@ async fn handle_reconnect_delay(
 /// NOTE: this resets the counters ONLY after Exhausted + a deliberate idle
 /// wait — never on connect. The session-acceptance latch is therefore
 /// untouched.
+/// Replace the credentials before a reconnect attempt. A QWS token does not
+/// outlive its expiry, so repeating the one from the first connect can be
+/// rejected for ever. Keeps the current pair when the refresh fails.
+async fn refresh_credentials(
+    config: &mut WsTransportConfig,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let Some(refresh) = config.credential_refresh.clone() else {
+        return;
+    };
+    let limit = Duration::from_millis(config.connect_timeout_ms.max(1000));
+    let fresh = tokio::select! {
+        fresh = tokio::time::timeout(limit, refresh.mint()) => fresh.ok().flatten(),
+        _ = shutdown_rx.changed() => None,
+    };
+    let Some((endpoint_url, jwt_qws)) = fresh else {
+        return;
+    };
+    config.endpoint_url.zeroize();
+    config.endpoint_url = endpoint_url;
+    if let Some(mut stale) = config.jwt_qws.replace(jwt_qws) {
+        stale.zeroize();
+    }
+}
+
 async fn idle_retry_after_exhausted(
     shutdown_rx: &mut watch::Receiver<bool>,
     reconnect_attempt: &mut u32,
@@ -1244,6 +1273,78 @@ struct CloudPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cloud that no longer accepts the token the session started with. The
+    /// reconnect loop must present the refreshed one, not repeat the old one.
+    #[tokio::test]
+    async fn reconnect_authenticates_with_refreshed_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (seen_tx, mut seen_rx) = mpsc::channel::<String>(16);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Some(Ok(WsMessage::Binary(frame))) = ws.next().await else {
+                    continue;
+                };
+                let (kind, payload) = decode_qcloud_frame(&frame).unwrap();
+                assert_eq!(kind, MSG_TYPE_AUTHENTICATE);
+                let jwt = Authenticate::decode(payload).unwrap().jwt.unwrap();
+                let accepted = jwt == "token-b";
+                seen_tx.send(jwt).await.unwrap();
+                if accepted {
+                    // Hold the session open until the client leaves.
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+                // Otherwise drop the socket, as the cloud does on rejection.
+            }
+        });
+
+        let mut config = WsTransportConfig::default();
+        config.endpoint_url = url.clone();
+        config.jwt_qws = Some("token-a".to_string());
+        config.reconnect_backoff_ms = 200;
+        config.credential_refresh = Some(crate::CredentialRefresh::new(move || {
+            let url = url.clone();
+            async move { Some((url, "token-b".to_string())) }
+        }));
+        let transport = NativeWsTransport::new();
+        transport.connect(config).await.unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let jwt = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+                .await
+                .expect("the transport must reconnect");
+            seen.push(jwt.unwrap());
+        }
+        transport.disconnect().await.unwrap();
+        assert_eq!(seen, ["token-a", "token-b"]);
+    }
+
+    /// A refresh that fails (API unreachable) must leave the current
+    /// credentials in place, and one that hangs must not block shutdown.
+    #[tokio::test]
+    async fn failed_or_hung_refresh_keeps_credentials_and_honours_shutdown() {
+        let (tx, mut rx) = watch::channel(false);
+        let mut config = WsTransportConfig::default();
+        config.endpoint_url = "ws://old".to_string();
+        config.jwt_qws = Some("token-a".to_string());
+        config.credential_refresh = Some(crate::CredentialRefresh::new(|| async { None }));
+        refresh_credentials(&mut config, &mut rx).await;
+        assert_eq!(config.endpoint_url, "ws://old");
+        assert_eq!(config.jwt_qws.as_deref(), Some("token-a"));
+
+        config.credential_refresh = Some(crate::CredentialRefresh::new(
+            std::future::pending::<Option<(String, String)>>,
+        ));
+        let waiter = tokio::spawn(async move { refresh_credentials(&mut config, &mut rx).await });
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("shutdown must cancel a hung refresh")
+            .unwrap();
+    }
 
     /// gap #12: `require_jwt` must default to `false` so the InMemory / test
     /// transport path keeps working without a JWT. Only the real Qobuz endpoint

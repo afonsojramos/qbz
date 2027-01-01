@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 use qbz_app::shell::AppRuntime;
 use qbz_qobuz::ApiError;
-use qconnect_transport_ws::WsTransportConfig;
+use qconnect_transport_ws::{CredentialRefresh, WsTransportConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::DaemonAdapter;
@@ -574,7 +574,41 @@ pub async fn resolve_transport_config(runtime: &Runtime) -> Result<WsTransportCo
     config.require_jwt = true;
     config.reconnect_idle_retry_ms = 60_000;
     config.subscribe_channels = subscribe_channels;
+    config.credential_refresh = Some(owner_credential_refresh(runtime));
     Ok(config)
+}
+
+/// Fresh owner credentials for each reconnect attempt. Environment overrides
+/// win, as they do for the first connect. Holds the runtime weakly so that the
+/// transport task cannot keep it alive.
+fn owner_credential_refresh(runtime: &Runtime) -> CredentialRefresh {
+    let runtime = Arc::downgrade(runtime);
+    CredentialRefresh::new(move || {
+        let runtime = runtime.clone();
+        async move {
+            let runtime = runtime.upgrade()?;
+            match fetch_qconnect_transport_credentials(&runtime).await {
+                Ok((endpoint, jwt)) => {
+                    let endpoint =
+                        normalize_opt_string(std::env::var("QBZ_QCONNECT_WS_ENDPOINT").ok())
+                            .or(endpoint)?;
+                    let jwt = normalize_opt_string(std::env::var("QBZ_QCONNECT_JWT_QWS").ok())
+                        .or_else(|| normalize_opt_string(std::env::var("QBZ_QCONNECT_JWT").ok()))
+                        .or(jwt)?;
+                    log::info!("[QConnect] reconnect: using a fresh token");
+                    Some((endpoint, jwt))
+                }
+                Err(failure) => {
+                    log::warn!(
+                        "[QConnect] reconnect: token refresh failed, keeping the current one \
+                         (category={})",
+                        failure.category()
+                    );
+                    None
+                }
+            }
+        }
+    })
 }
 
 async fn fetch_qconnect_transport_credentials(
@@ -589,11 +623,12 @@ async fn fetch_qconnect_transport_credentials(
         .clone()
         .ok_or(QconnectCredentialFailure::ApiClientUnavailable)?;
 
-    let (endpoint, _expires_at, jwt) = client
+    let (endpoint, expires_at, jwt) = client
         .create_qconnect_token()
         .await
         .map_err(|error| classify_qconnect_credential_error(&error))?
         .into_parts();
+    log::info!("[QConnect] token minted, expires_at={expires_at} (unix time)");
     let endpoint_url = normalize_opt_string(endpoint);
     let jwt_qws = normalize_opt_string(Some(jwt));
 
