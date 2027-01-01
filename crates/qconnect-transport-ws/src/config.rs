@@ -1,6 +1,27 @@
-use std::fmt;
+use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
 use zeroize::Zeroize;
+
+type RefreshFuture = Pin<Box<dyn Future<Output = Option<(String, String)>> + Send>>;
+
+/// Mints a fresh `(endpoint_url, jwt_qws)` pair before each reconnect attempt.
+/// `None` means no fresh pair is available; the transport keeps the current one.
+#[derive(Clone)]
+pub struct CredentialRefresh(Arc<dyn Fn() -> RefreshFuture + Send + Sync>);
+
+impl CredentialRefresh {
+    pub fn new<F, Fut>(mint: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<(String, String)>> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(mint())))
+    }
+
+    pub(crate) fn mint(&self) -> RefreshFuture {
+        (self.0)()
+    }
+}
 
 /// WebSocket transport configuration.
 ///
@@ -36,6 +57,10 @@ pub struct WsTransportConfig {
     pub auto_subscribe: bool,
     pub subscribe_channels: Vec<Vec<u8>>,
     pub qcloud_proto: u32,
+    /// Source of fresh credentials for reconnects. `None` (default) keeps the
+    /// initial pair, which is right for delegated sessions: this host cannot
+    /// mint credentials for the controller's account.
+    pub credential_refresh: Option<CredentialRefresh>,
 }
 
 impl WsTransportConfig {
@@ -66,6 +91,7 @@ impl fmt::Debug for WsTransportConfig {
             .field("auto_subscribe", &self.auto_subscribe)
             .field("subscribe_channels", &self.subscribe_channels)
             .field("qcloud_proto", &self.qcloud_proto)
+            .field("credential_refresh", &self.credential_refresh.is_some())
             .finish()
     }
 }
@@ -91,6 +117,7 @@ impl Default for WsTransportConfig {
             auto_subscribe: true,
             subscribe_channels: Vec::new(),
             qcloud_proto: 1,
+            credential_refresh: None,
         }
     }
 }

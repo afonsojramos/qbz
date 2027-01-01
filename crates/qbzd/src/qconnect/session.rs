@@ -13,10 +13,10 @@
 //! sites untouched; owner may fold these back into the shared path later):
 //!   (a) `deferred_renderer_join` reports the player's REAL volume instead of the
 //!       hardcoded `json!({"volume": 100})` (qconnect_service.rs:2711-2715; §7.4).
-//!   (b) `bootstrap_after_reconnect` RE-RESOLVES transport credentials via
-//!       `resolve_transport_config` so a reconnect after JWT expiry recovers
-//!       (IV3 — the WS transport reuses `last_config` and never re-resolves
-//!       `/qws/createToken`; design-input/qconnect-headless.md §7.6.7).
+//!   (b) reconnects authenticate with a fresh `/qws/createToken` credential
+//!       (IV3; design-input/qconnect-headless.md §7.6.7). The transport mints it
+//!       through `WsTransportConfig::credential_refresh` BEFORE it connects:
+//!       refreshing here, after the connect, never reached the transport loop.
 //!
 //! The desktop's D5 offline-mode parks are dropped: qbzd has no offline MODE.
 
@@ -37,7 +37,7 @@ use super::lan::DaemonLanProjectionSlot;
 use super::sink::{DaemonEventSink, DaemonQconnectApp};
 use super::transport::{
     device_info_with_volume_mode, load_persisted_device_name,
-    resolve_transport_config, QconnectJoinSessionRequest, AUDIO_QUALITY_HIRES_LEVEL2,
+    QconnectJoinSessionRequest, AUDIO_QUALITY_HIRES_LEVEL2,
 };
 use super::{update_lifecycle_state_if_running, DaemonQconnectInner};
 use crate::adapter::DaemonAdapter;
@@ -106,48 +106,6 @@ impl SessionLoopHost for DaemonSessionLoopHost {
     }
 
     async fn bootstrap_after_reconnect(&self) {
-        if !self.authority.is_current(self.stamp) {
-            return;
-        }
-        // FIX (b) (IV3, daemon-copy only): the WS transport reuses `last_config`
-        // on in-loop reconnects and never re-resolves `/qws/createToken`, so a
-        // reconnect after the JWT expires keeps failing. Re-resolve the transport
-        // credentials (fresh `/qws/createToken`) and latch the new config into the
-        // runtime so a subsequent full reconnect uses valid credentials. The
-        // desktop copy does NOT do this.
-        match resolve_transport_config(&self.runtime).await {
-            Ok(fresh) => {
-                if !self.authority.is_current(self.stamp) {
-                    return;
-                }
-                let latched = {
-                    let mut guard = self
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(rt) = guard.runtime.as_mut() {
-                        if rt.stamp == self.stamp {
-                            rt.config = fresh;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                };
-                if !latched || !self.authority.is_current(self.stamp) {
-                    return;
-                }
-                log::info!("[QConnect] reconnect: re-resolved transport credentials (fresh JWT)");
-            }
-            Err(err) => {
-                if !self.authority.is_current(self.stamp) {
-                    return;
-                }
-                log::warn!("[QConnect] reconnect: credential re-resolve failed: {err}");
-            }
-        }
         if !self.authority.is_current(self.stamp) {
             return;
         }
